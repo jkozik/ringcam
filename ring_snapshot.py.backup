@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""
+Ring Camera Snapshot Capture - Compatible with ring-doorbell 0.9.x
+Captures images from Ring cameras and uploads to FTP server
+"""
+
+import json
+import logging
+import os
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from ftplib import FTP, FTP_TLS
+
+try:
+    from ring_doorbell import Ring, Auth
+    from ring_doorbell.exceptions import Requires2FAError
+    import requests
+except ImportError:
+    print("Error: Required packages not installed.")
+    print("Run: pip install -r requirements.txt")
+    sys.exit(1)
+
+# Configuration
+PROJECT_DIR = Path(__file__).parent
+CONFIG_DIR = PROJECT_DIR / "config"
+IMAGE_DIR = PROJECT_DIR / "images"
+LOG_DIR = PROJECT_DIR / "logs"
+TOKEN_FILE = CONFIG_DIR / "ring_token.json"
+
+# Ensure directories exist
+IMAGE_DIR.mkdir(exist_ok=True)
+LOG_DIR.mkdir(exist_ok=True)
+
+# Setup logging
+log_file = LOG_DIR / f"ring_snapshot_{datetime.now().strftime('%Y%m')}.log"
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler(log_file),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger(__name__)
+
+
+def load_config(config_file):
+    """Load configuration from JSON file"""
+    try:
+        with open(CONFIG_DIR / config_file, 'r') as f:
+            return json.load(f)
+    except FileNotFoundError:
+        logger.error(f"Configuration file not found: {config_file}")
+        sys.exit(1)
+    except json.JSONDecodeError as e:
+        logger.error(f"Invalid JSON in {config_file}: {e}")
+        sys.exit(1)
+
+
+def save_token(auth):
+    """Save authentication token for future use"""
+    try:
+        # In v0.9.x, access token via _oauth attribute
+        token_data = {
+            'access_token': auth._oauth.access_token,
+            'refresh_token': auth._oauth.refresh_token,
+            'expires_at': auth._oauth.expires_at
+        }
+        
+        with open(TOKEN_FILE, 'w') as f:
+            json.dump(token_data, f, indent=2)
+        os.chmod(TOKEN_FILE, 0o600)
+        logger.info(f"Token saved to {TOKEN_FILE}")
+        return True
+    except Exception as e:
+        logger.warning(f"Could not save token: {e}")
+        return False
+
+
+def load_token():
+    """Load saved token if available"""
+    try:
+        if TOKEN_FILE.exists():
+            with open(TOKEN_FILE, 'r') as f:
+                return json.load(f)
+        return None
+    except Exception as e:
+        logger.warning(f"Could not load token: {e}")
+        return None
+
+
+def authenticate_ring(username, password):
+    """Authenticate with Ring API with 2FA support"""
+    logger.info("Authenticating with Ring...")
+    
+    # Check for saved token
+    saved_token = load_token()
+    
+    try:
+        auth = Auth("RingCameraCapture/1.0")
+        
+        if saved_token:
+            logger.info("Attempting to use saved token...")
+            try:
+                # Try to use saved token
+                auth._oauth.access_token = saved_token.get('access_token')
+                auth._oauth.refresh_token = saved_token.get('refresh_token')
+                auth._oauth.expires_at = saved_token.get('expires_at')
+                
+                # Test if token works
+                ring = Ring(auth)
+                ring.update_data()
+                logger.info("Saved token is valid!")
+                return ring
+                
+            except Exception as e:
+                logger.warning(f"Saved token invalid: {e}")
+                logger.info("Will authenticate with username/password...")
+                if TOKEN_FILE.exists():
+                    TOKEN_FILE.unlink()
+        
+        # Need fresh authentication
+        logger.info("Starting fresh authentication...")
+        
+        try:
+            auth.fetch_token(username, password)
+            logger.info("Authenticated without 2FA")
+            
+        except Requires2FAError:
+            logger.info("2FA required")
+            
+            # Check if running interactively
+            if not sys.stdin.isatty():
+                logger.error("2FA required but running non-interactively (cron)")
+                logger.error("Please run manually once: python ring_snapshot.py")
+                sys.exit(1)
+            
+            # Prompt for 2FA code
+            logger.info("You should receive a 2FA code via text/email")
+            code = input("Enter the 2FA code: ").strip()
+            
+            auth.fetch_token(username, password, code)
+            logger.info("2FA authentication successful!")
+        
+        # Save token for future use
+        save_token(auth)
+        
+        # Create Ring instance
+        ring = Ring(auth)
+        ring.update_data()
+        logger.info("Ring authentication successful")
+        return ring
+        
+    except Exception as e:
+        logger.error(f"Authentication failed: {e}")
+        if TOKEN_FILE.exists():
+            logger.info("Removing invalid token")
+            TOKEN_FILE.unlink()
+        sys.exit(1)
+
+
+def get_camera_by_name(ring, camera_name):
+    """Find camera by name - compatible with v0.9.x"""
+    devices = ring.devices()
+    
+    # Check doorbells
+    for doorbell in devices.doorbots:
+        if doorbell.name == camera_name:
+            logger.info(f"Found doorbell: {camera_name}")
+            return doorbell
+    
+    # Check stickup cameras
+    for camera in devices.stickup_cams:
+        if camera.name == camera_name:
+            logger.info(f"Found camera: {camera_name}")
+            return camera
+    
+    # Check other devices
+    for camera in devices.other:
+        if camera.name == camera_name:
+            logger.info(f"Found device: {camera_name}")
+            return camera
+    
+    # Not found - list available
+    logger.warning(f"Camera not found: {camera_name}")
+    all_cameras = [d.name for d in devices.doorbots]
+    all_cameras.extend([c.name for c in devices.stickup_cams])
+    all_cameras.extend([c.name for c in devices.other])
+    logger.info(f"Available cameras: {all_cameras}")
+    
+    return None
+
+
+def capture_snapshot(camera, output_path):
+    """Capture snapshot from Ring camera"""
+    try:
+        logger.info(f"Capturing snapshot from {camera.name}...")
+        
+        # Request snapshot update
+        camera.update_snapshot()
+        time.sleep(3)  # Wait for snapshot
+        
+        # Get snapshot URL
+        snapshot_url = None
+        
+        # Try different methods to get snapshot
+        if hasattr(camera, 'last_recording_url'):
+            snapshot_url = camera.last_recording_url
+        
+        if not snapshot_url and hasattr(camera, 'recording_url'):
+            snapshot_url = camera.recording_url
+        
+        # Try history if no URL yet
+        if not snapshot_url:
+            try:
+                history = camera.history(limit=1)
+                if history:
+                    snapshot_url = history[0].get('recording', {}).get('url')
+            except:
+                pass
+        
+        if not snapshot_url:
+            logger.warning(f"No snapshot URL for {camera.name}")
+            return False
+        
+        # Download snapshot
+        logger.info(f"Downloading snapshot...")
+        response = requests.get(snapshot_url, timeout=30)
+        response.raise_for_status()
+        
+        # Save to file
+        with open(output_path, 'wb') as f:
+            f.write(response.content)
+        
+        file_size = os.path.getsize(output_path)
+        logger.info(f"Snapshot saved: {output_path.name} ({file_size:,} bytes)")
+        return True
+        
+    except Exception as e:
+        logger.error(f"Snapshot capture failed: {e}")
+        return False
+
+
+def upload_to_ftp(local_file, ftp_config):
+    """Upload file to FTP server"""
+    try:
+        logger.info(f"Uploading to FTP...")
+        
+        # Connect
+        if ftp_config.get('use_tls', False):
+            ftp = FTP_TLS()
+        else:
+            ftp = FTP()
+        
+        ftp.connect(ftp_config['host'], ftp_config.get('port', 21))
+        ftp.login(ftp_config['username'], ftp_config['password'])
+        
+        if ftp_config.get('use_tls', False):
+            ftp.prot_p()
+        
+        # Change to remote directory
+        remote_path = ftp_config.get('remote_path', '/')
+        try:
+            ftp.cwd(remote_path)
+        except:
+            logger.warning(f"Could not cd to {remote_path}")
+        
+        # Upload
+        filename = os.path.basename(local_file)
+        with open(local_file, 'rb') as f:
+            ftp.storbinary(f'STOR {filename}', f)
+        
+        ftp.quit()
+        logger.info(f"Upload successful: {filename}")
+        return True
+        
+    except Exception as e:
+        logger.error(f"FTP upload failed: {e}")
+        return False
+
+
+def main():
+    """Main execution"""
+    start_time = time.time()
+    logger.info("=" * 60)
+    logger.info("Ring Camera Snapshot Capture - Starting")
+    logger.info("=" * 60)
+    
+    # Load configs
+    ring_config = load_config('ring_config.json')
+    ftp_config = load_config('ftp_config.json')
+    
+    # Authenticate
+    ring = authenticate_ring(ring_config['username'], ring_config['password'])
+    
+    # Process cameras
+    success_count = 0
+    for cam_config in ring_config['cameras']:
+        camera_name = cam_config['name']
+        output_filename = cam_config['output_filename']
+        output_path = IMAGE_DIR / output_filename
+        
+        logger.info(f"Processing: {camera_name}")
+        
+        camera = get_camera_by_name(ring, camera_name)
+        if not camera:
+            continue
+        
+        if not capture_snapshot(camera, output_path):
+            continue
+        
+        if upload_to_ftp(output_path, ftp_config):
+            success_count += 1
+    
+    # Summary
+    elapsed = time.time() - start_time
+    logger.info("=" * 60)
+    logger.info(f"Completed: {success_count}/{len(ring_config['cameras'])} successful")
+    logger.info(f"Elapsed: {elapsed:.2f}s")
+    logger.info("=" * 60)
+    
+    if success_count == 0:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        logger.info("Interrupted by user")
+        sys.exit(0)
+    except Exception as e:
+        logger.error(f"Unexpected error: {e}", exc_info=True)
+        sys.exit(1)
+
+
+

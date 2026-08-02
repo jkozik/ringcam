@@ -1,0 +1,10 @@
+{
+  "username": "your-ring-email@example.com",
+  "password": "your-ring-password",
+  "cameras": [
+    {
+      "name": "Front Door",
+      "output_filename": "ring-front.jpg"
+    }
+  ]
+}

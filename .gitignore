@@ -1,0 +1,42 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+
+# Configuration files with credentials
+config/*.json
+config/*.env
+*.env
+
+# Keep example files
+!config/*.example
+
+# Logs
+logs/*.log
+*.log
+
+# Images (temporary storage)
+images/*.jpg
+images/*.jpeg
+images/*.png
+
+# Keep directory structure
+!images/.gitkeep
+!logs/.gitkeep
+!config/.gitkeep
+
+# Backup files
+*.bak
+*~
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db

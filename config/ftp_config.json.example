@@ -1,0 +1,8 @@
+{
+  "host": "your-kubernetes-ftp-server",
+  "port": 21,
+  "username": "ftp-username",
+  "password": "ftp-password",
+  "remote_path": "/path/to/sancapweather/images/",
+  "use_tls": false
+}
