@@ -40,8 +40,11 @@ FTP_CONFIG_PATH = SCRIPT_DIR / 'config' / 'ftp_config.json'
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def load_ftp_config():
+    """ftp_config.json is one target {...} or a list of targets [{...}, ...]
+    (2026-11-25: old sancapweather.com + new.sancapweather.com)."""
     with open(FTP_CONFIG_PATH) as f:
-        return json.load(f)
+        cfg = json.load(f)
+    return cfg if isinstance(cfg, list) else [cfg]
 
 
 def fetch_image(raw_path: Path) -> bool:
@@ -118,7 +121,11 @@ def upload_to_ftp(image_path: Path, ftp_config: dict) -> bool:
         ftp = FTP()
         ftp.connect(ftp_config['host'], ftp_config['port'], timeout=30)
         ftp.login(ftp_config['username'], ftp_config['password'])
-        ftp.cwd(ftp_config['remote_path'])
+        try:
+            ftp.cwd(ftp_config['remote_path'])
+        except Exception:
+            ftp.mkd(ftp_config['remote_path'])
+            ftp.cwd(ftp_config['remote_path'])
 
         remote_filename = image_path.name
         with open(image_path, 'rb') as f:
@@ -140,7 +147,7 @@ def main():
     logger.info("Ring Camera Snapshot - Starting")
     logger.info("=" * 60)
 
-    ftp_config = load_ftp_config()
+    ftp_targets = load_ftp_config()
 
     raw_path    = IMAGES_DIR / 'raw_snapshot.jpg'
     output_path = IMAGES_DIR / 'sancap-bayou-view.jpg'
@@ -155,9 +162,10 @@ def main():
         logger.error("ffmpeg overlay failed — aborting")
         sys.exit(1)
 
-    # Step 3: Upload via FTP
-    if not upload_to_ftp(output_path, ftp_config):
-        logger.error("FTP upload failed — aborting")
+    # Step 3: Upload via FTP to every target (one failing doesn't stop the rest)
+    failed = [f"{t['host']}:{t['port']}" for t in ftp_targets if not upload_to_ftp(output_path, t)]
+    if failed:
+        logger.error(f"FTP upload failed for {failed}")
         sys.exit(1)
 
     elapsed = time.time() - start_time
