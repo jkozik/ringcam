@@ -2,8 +2,11 @@
 """
 Ring Camera Snapshot Capture and Upload
 Fetches image from Home Assistant camera proxy, applies timestamp overlay, uploads via FTP.
+Detects a stuck camera (HA serving the same image) and flags it in the heading and in
+camera_status.txt, which is uploaded next to the image for Zabbix to watch. See NOTES.md.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -36,6 +39,11 @@ ENTITY_ID    = "camera.bayou_view_from_deck_live_view"
 CAMERA_LABEL = "Bayou View from Deck - Sanibel Island, FL"
 
 FTP_CONFIG_PATH = SCRIPT_DIR / 'config' / 'ftp_config.json'
+
+# Stale-image detection: if HA returns byte-identical images for this long, flag STALE.
+STALE_AFTER_MINUTES = 60
+STATE_PATH  = IMAGES_DIR / 'camera_state.json'   # {"sha256": ..., "since": epoch}
+STATUS_PATH = IMAGES_DIR / 'camera_status.txt'   # uploaded; first word OK or STALE
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -70,8 +78,42 @@ def fetch_image(raw_path: Path) -> bool:
         return False
 
 
-def apply_timestamp_overlay(raw_path: Path, output_path: Path) -> bool:
-    """Apply black banner + timestamp overlay using ffmpeg."""
+def check_stale(raw_path: Path):
+    """Compare the fetched image with the previous one.
+    Returns (stale, since) where since is when the current image was first seen."""
+    digest = hashlib.sha256(raw_path.read_bytes()).hexdigest()
+    now = time.time()
+    try:
+        state = json.loads(STATE_PATH.read_text())
+    except (OSError, ValueError):
+        state = {}
+    if state.get('sha256') != digest:
+        state = {'sha256': digest, 'since': now}
+        STATE_PATH.write_text(json.dumps(state) + "\n")
+    since = datetime.fromtimestamp(state['since'], EASTERN)
+    unchanged_min = (now - state['since']) / 60
+    stale = unchanged_min > STALE_AFTER_MINUTES
+    if stale:
+        logger.warning(f"Camera image STALE: unchanged since {since:%Y-%m-%d %H:%M:%S %Z} "
+                       f"({unchanged_min:.0f} min)")
+    return stale, since
+
+
+def write_status(stale: bool, since: datetime) -> None:
+    """camera_status.txt: line 1 is 'OK' or 'STALE since ...' (Zabbix matches on it)."""
+    checked = datetime.now(EASTERN)
+    unchanged_min = (checked - since).total_seconds() / 60
+    first = f"STALE since {since:%Y-%m-%d %H:%M:%S %Z}" if stale else "OK"
+    STATUS_PATH.write_text(
+        f"{first}\n"
+        f"image unchanged for {unchanged_min:.0f} min (stale after {STALE_AFTER_MINUTES})\n"
+        f"checked {checked:%Y-%m-%d %H:%M:%S %Z}\n"
+    )
+
+
+def apply_timestamp_overlay(raw_path: Path, output_path: Path, stale_since=None) -> bool:
+    """Apply black banner + timestamp overlay using ffmpeg.
+    If stale_since is set, add a red 'STALE since ...' at the right end of the banner."""
     eastern_time = datetime.now(EASTERN)
     timestamp = eastern_time.strftime("%Y-%m-%d %H:%M:%S EST")
     # Escape special characters for ffmpeg drawtext: colons and spaces
@@ -89,6 +131,16 @@ def apply_timestamp_overlay(raw_path: Path, output_path: Path) -> bool:
         ":x=10"
         ":y=8"
     )
+    if stale_since is not None:
+        stale_txt = f"STALE since {stale_since:%Y-%m-%d %H:%M}".replace(":", "\\:").replace(" ", "\\ ")
+        vf += (
+            f",drawtext=text='{stale_txt}'"
+            ":fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+            ":fontsize=20"
+            ":fontcolor=0xFF4040"
+            ":x=w-tw-10"
+            ":y=8"
+        )
 
     cmd = [
         'ffmpeg',
@@ -157,13 +209,18 @@ def main():
         logger.error("Image fetch failed — aborting")
         sys.exit(1)
 
-    # Step 2: Apply timestamp overlay
-    if not apply_timestamp_overlay(raw_path, output_path):
+    # Step 2: Is HA stuck serving the same image?
+    stale, since = check_stale(raw_path)
+    write_status(stale, since)
+
+    # Step 3: Apply timestamp overlay (with STALE marker in the heading if stuck)
+    if not apply_timestamp_overlay(raw_path, output_path, since if stale else None):
         logger.error("ffmpeg overlay failed — aborting")
         sys.exit(1)
 
-    # Step 3: Upload via FTP to every target (one failing doesn't stop the rest)
-    failed = [f"{t['host']}:{t['port']}" for t in ftp_targets if not upload_to_ftp(output_path, t)]
+    # Step 4: Upload image + status file to every target (one failing doesn't stop the rest)
+    failed = [f"{t['host']}:{t['port']}" for t in ftp_targets
+              if not (upload_to_ftp(output_path, t) and upload_to_ftp(STATUS_PATH, t))]
     if failed:
         logger.error(f"FTP upload failed for {failed}")
         sys.exit(1)

@@ -1,8 +1,18 @@
-{
-  "host": "your-kubernetes-ftp-server",
-  "port": 21,
-  "username": "ftp-username",
-  "password": "ftp-password",
-  "remote_path": "/path/to/sancapweather/images/",
-  "use_tls": false
-}
+[
+  {
+    "host": "192.168.100.208",
+    "port": 30321,
+    "username": "ftp-username",
+    "password": "ftp-password",
+    "remote_path": "public_html/webcam",
+    "use_tls": false
+  },
+  {
+    "host": "192.168.100.208",
+    "port": 30521,
+    "username": "ftp-username-2",
+    "password": "ftp-password-2",
+    "remote_path": "/public_html/webcam",
+    "use_tls": false
+  }
+]
