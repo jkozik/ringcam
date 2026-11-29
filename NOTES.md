@@ -5,17 +5,22 @@ These are working details for maintaining the webcam pipeline. For what it is an
 ## Data flow
 
 ```
-Ring camera "Bayou View from Deck"
-   │  (Ring cloud; Home Assistant's Ring integration holds the login)
+Ring camera "Bayou View from Deck"  (battery + solar; Ring app Snapshot Capture: 14 min)
+   │  Ring cloud
    ▼
-Home Assistant  https://ha.jackkozik.com
-   │  GET /api/camera_proxy/camera.bayou_view_from_deck_live_view
+ring-mqtt (Docker on osprey, 192.168.0.28; its own Ring login/refresh token)
+   │  snapshot mode Interval → MQTT ring/<location>/camera/<device>/snapshot/{image,attributes}
+   ▼
+Home Assistant  https://ha.jackkozik.com  (on osprey, same MQTT broker)
+   │  entity camera.bayou_view_from_deck_snapshot, attribute timestamp (epoch s)
+   │  GET /api/camera_proxy/camera.bayou_view_from_deck_snapshot   → JPEG (640x360)
+   │  GET /api/states/camera.bayou_view_from_deck_snapshot         → timestamp
    │  Authorization: Bearer $HA_TOKEN
    ▼
 ring_snapshot.py on 192.168.100.128 (cron */5, via run_snapshot.sh)
-   │  images/raw_snapshot.jpg  → stale check (sha256)  → images/camera_state.json
-   │  ffmpeg heading overlay   → images/sancap-bayou-view.jpg
-   │                           → images/camera_status.txt
+   │  images/raw_snapshot.jpg  → picture age from timestamp → STALE if > 60 min
+   │  ffmpeg: enlarge to 1280 wide + heading → images/sancap-bayou-view.jpg
+   │                                         → images/camera_status.txt
    ▼  FTP, both files, to each target in config/ftp_config.json
 192.168.100.208:30321  user sancap          → sancapweather.com
 192.168.100.208:30521  user sancapvueweewx  → new.sancapweather.com
@@ -37,39 +42,53 @@ ring_snapshot.py on 192.168.100.128 (cron */5, via run_snapshot.sh)
 | `config/ftp_config.json.example` | yes | Template for the above |
 | `images/raw_snapshot.jpg` | no | Image exactly as Home Assistant returned it |
 | `images/sancap-bayou-view.jpg` | no | Image with heading; the file that gets uploaded |
-| `images/camera_state.json` | no | `{"sha256": …, "since": epoch}` of the current raw image |
+| `images/camera_state.json` | no | `{"sha256": …, "since": epoch}`: fallback age if the timestamp is missing |
 | `images/camera_status.txt` | no | Stale status; uploaded next to the image |
 | `logs/cron.log` | no | All output; one block per run |
 
+## Picture source: why the ring-mqtt snapshot entity
+
+The official Ring integration's `camera.bayou_view_from_deck_live_view` returns a frame from the camera's **last motion recording**, not a live still. With no motion (all night, or a calm day), it serves the same picture for hours. That caused the 2026-11-25 → 11-28 "freeze", and it was still happening after Home Assistant was re-authenticated.
+
+Ring battery cameras do take periodic stills (**Snapshot Capture** in the Ring app, set to 14 min, rated "minimal battery impact"). The official integration doesn't expose them, but **ring-mqtt** does. In Interval mode it reads the Snapshot Capture interval and publishes each still as `camera.bayou_view_from_deck_snapshot`, with a `timestamp` attribute (`{"timestamp": 1795911297, "type": "interval"}`).
+
+Notes:
+- Snapshots are **640×360**. The script enlarges them to 1280 wide (`MIN_WIDTH`) so the heading fits and the website layout is unchanged. The picture is softer than the old 1080p recording frames.
+- ring-mqtt has its own Ring login. If it's ever lost, redo the 2FA login on its web page, `http://192.168.0.28:55123`.
+- ring-mqtt and Home Assistant must use the **same** MQTT broker (osprey's). The Naperville ↔ osprey broker-to-broker link isn't in this path, and `ring/#` should stay off that link.
+- The old `…_live_view` entity still exists and can be used as an emergency fallback by changing `ENTITY_ID`.
+
 ## Stale-image detection
 
-Home Assistant can keep answering with HTTP 200 and a perfectly valid JPEG that's hours or days old, so a successful fetch proves nothing. A live camera never returns byte-identical images, so the script compares fingerprints:
+Home Assistant can keep answering with HTTP 200 and a perfectly valid JPEG that's hours old, so a successful fetch proves nothing. The script checks the picture's age instead:
 
-1. After each fetch, compute the sha256 of `raw_snapshot.jpg`. This is the raw image, before the heading is added; the heading contains the time, so the output image changes every run regardless.
-2. If the hash differs from `camera_state.json`, save the new hash with `since = now`.
-3. If the hash is unchanged for more than `STALE_AFTER_MINUTES` (60, set near the top of `ring_snapshot.py`), the image is stale:
-   - The log gets `WARNING - Camera image STALE: unchanged since …`.
+1. After fetching the image, read the entity's `timestamp` attribute, which says when Ring took the picture.
+2. If it's older than `STALE_AFTER_MINUTES` (60, set near the top of `ring_snapshot.py`), the picture is stale. With 14-minute snapshots, that's 4 missed in a row:
+   - The log gets `WARNING - Camera image STALE: no new picture since …`.
    - A red `STALE since YYYY-MM-DD HH:MM` is added at the right end of the heading. Nothing is drawn over the picture itself.
    - The first line of `camera_status.txt` becomes `STALE since …`.
+3. **Fallback:** if the timestamp can't be read, the age is how long the image bytes have been unchanged, using its sha256 stored in `camera_state.json`. The heading then shows the time the bytes were first seen.
 4. The run still uploads and still exits 0. A stale image isn't a script failure, and the alert comes from Zabbix.
+
+The heading's time is **when the picture was taken**, not when the script ran.
 
 `camera_status.txt` looks like this:
 
 ```
 OK
-image unchanged for 0 min (stale after 60)
-checked 2026-11-27 21:40:36 EST
+picture taken 2026-11-28 19:14:57 EST, 6 min ago (stale after 60)
+checked 2026-11-28 19:20:37 EST
 ```
 
 or, when stale:
 
 ```
-STALE since 2026-11-25 12:33:27 EST
-image unchanged for 3427 min (stale after 60)
-checked 2026-11-27 21:40:18 EST
+STALE since 2026-11-28 16:14:57 EST
+picture taken 2026-11-28 16:14:57 EST, 186 min ago (stale after 60)
+checked 2026-11-28 19:20:28 EST
 ```
 
-To reset the check (for example after testing), delete `images/camera_state.json`.
+To reset the fallback state (for example after testing), delete `images/camera_state.json`.
 
 ## Zabbix monitoring
 
@@ -86,7 +105,7 @@ The checks run on **192.168.100.153**, the NFS server where the uploaded files l
 
 | Name | Expression | Catches |
 |---|---|---|
-| Webcam image STALE | `find(/HOST/vfs.file.contents[/home/nfs/weather-stations/sancap/public_html/webcam/camera_status.txt],,"like","STALE")=1` | Home Assistant serving the same image (the 2026-11-25 failure) |
+| Webcam image STALE | `find(/HOST/vfs.file.contents[/home/nfs/weather-stations/sancap/public_html/webcam/camera_status.txt],,"like","STALE")=1` | No new Ring snapshot for over an hour (ring-mqtt, its Ring login, MQTT, or the camera) |
 | Webcam not updating | `now()-last(/HOST/vfs.file.time[/home/nfs/weather-stations/sancap/public_html/webcam/sancap-bayou-view.jpg,modify])>900` | cron, the script, HA unreachable, or FTP: anything that stops uploads |
 
 Notes:
@@ -96,16 +115,18 @@ Notes:
 
 ## Troubleshooting
 
-**Image STALE / byte count identical every run.** Home Assistant is serving a cached image. Check the Ring integration in Home Assistant (Settings → Devices & services → Ring) for an authentication error, then re-authenticate. Changing the Ring account password makes this necessary. That's what fixed the 2026-11-28 freeze. You can test without uploading anything:
+**Image STALE.** ring-mqtt has stopped delivering snapshots. Check, in this order:
+1. **The timestamp in Home Assistant.** It should be under 15 minutes old:
+   ```bash
+   set -a; . ./.env; set +a
+   curl -s -H "Authorization: Bearer $HA_TOKEN" \
+     https://ha.jackkozik.com/api/states/camera.bayou_view_from_deck_snapshot | python3 -m json.tool
+   ```
+2. **The ring-mqtt container on osprey.** Is it running? Do its logs show auth errors? If the Ring login was lost, for example after a Ring password change, redo it at `http://192.168.0.28:55123`.
+3. **The camera's snapshot mode** in Home Assistant. It should still be **Interval**.
+4. **The Ring app.** Snapshot Capture should still be on (14 min), and the camera online and charged.
 
-```bash
-set -a; . ./.env; set +a
-curl -s -o /tmp/t.jpg -w "%{http_code} %{size_download}\n" \
-  -H "Authorization: Bearer $HA_TOKEN" \
-  https://ha.jackkozik.com/api/camera_proxy/camera.bayou_view_from_deck_live_view
-```
-
-Run it twice a few minutes apart. The sizes should differ.
+While it's being fixed, the website keeps showing the last picture with STALE in the heading.
 
 **`HTTP 401`.** The Home Assistant token in `.env` was revoked or has expired. Create a new long-lived token.
 
@@ -119,7 +140,9 @@ Run it twice a few minutes apart. The sizes should differ.
 - **2026-11-25** — Added multiple FTP targets so the image goes to both sancapweather.com and new.sancapweather.com. The old site's FTP host moved from .204 to .208.
 - **2026-11-25 → 11-28** — Home Assistant served one cached daytime image for about 2½ days, with every run reporting success. It was fixed by re-authenticating the Ring integration in Home Assistant after the Ring password change.
 - **2026-11-27** — Old backup copies and Ring-API diagnostic scripts were removed from the repo. A real Ring password had been committed in `check_auth_structure.py`, so the password was changed.
-- **2026-11-28** — Added stale-image detection, the STALE heading, the uploaded `camera_status.txt`, and the Zabbix checks on .153.
+- **2026-11-28** — Added stale-image detection, the STALE heading, the uploaded `camera_status.txt`, and the Zabbix checks on .153. It immediately showed that the `…_live_view` image only changes on motion.
+- **2026-11-28** — Ring Snapshot Capture changed from 1 h to 14 min, and ring-mqtt set up on osprey.
+- **2026-11-29** — Switched to `camera.bayou_view_from_deck_snapshot`. The heading now shows when the picture was taken, STALE is based on that time, and 640×360 snapshots are enlarged to 1280 wide.
 
 ## Leftovers / known quirks
 
@@ -127,4 +150,4 @@ Run it twice a few minutes apart. The sizes should differ.
 - `requirements.txt` still lists `ring-doorbell` and `python-dotenv`, which the script no longer uses. Only `requests` and `pytz` are needed.
 - `files.zip` and `ringcam-project.tar.gz` are old January snapshots of the Ring-API version.
 - The heading always says `EST`, even during daylight saving time. The clock is correct (America/New_York); only the label is hard-coded.
-- At night the Ring still image may legitimately change less often. If STALE fires at night with no real problem, raise `STALE_AFTER_MINUTES`.
+- ring-mqtt pauses interval snapshots while the camera is recording motion, and a battery camera can't take a snapshot mid-recording. A long run of motion could briefly delay snapshots. If STALE fires with no real problem, raise `STALE_AFTER_MINUTES`.

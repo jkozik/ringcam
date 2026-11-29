@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
 Ring Camera Snapshot Capture and Upload
-Fetches image from Home Assistant camera proxy, applies timestamp overlay, uploads via FTP.
-Detects a stuck camera (HA serving the same image) and flags it in the heading and in
-camera_status.txt, which is uploaded next to the image for Zabbix to watch. See NOTES.md.
+Fetches the latest Ring snapshot from Home Assistant (ring-mqtt snapshot entity), adds a
+heading with the camera name and the time the picture was taken, and uploads via FTP.
+If the picture is too old it is flagged STALE in the heading and in camera_status.txt,
+which is uploaded next to the image for Zabbix to watch. See NOTES.md.
 """
 
 import hashlib
@@ -35,14 +36,19 @@ IMAGES_DIR.mkdir(exist_ok=True)
 
 HA_URL       = "https://ha.jackkozik.com"
 HA_TOKEN     = os.environ.get('HA_TOKEN')
-ENTITY_ID    = "camera.bayou_view_from_deck_live_view"
+# ring-mqtt snapshot entity (fresh still every ~14 min; attribute "timestamp" = epoch seconds).
+# The official Ring integration's camera.bayou_view_from_deck_live_view only shows the last
+# motion recording, so it can be hours old.
+ENTITY_ID    = "camera.bayou_view_from_deck_snapshot"
+MIN_WIDTH    = 1280   # Ring snapshots are 640x360; enlarge so the heading fits
 CAMERA_LABEL = "Bayou View from Deck - Sanibel Island, FL"
 
 FTP_CONFIG_PATH = SCRIPT_DIR / 'config' / 'ftp_config.json'
 
-# Stale-image detection: if HA returns byte-identical images for this long, flag STALE.
+# Stale-image detection: flag STALE if the picture is older than this. Age comes from the
+# entity's "timestamp" attribute; if that is missing, from how long the image bytes are unchanged.
 STALE_AFTER_MINUTES = 60
-STATE_PATH  = IMAGES_DIR / 'camera_state.json'   # {"sha256": ..., "since": epoch}
+STATE_PATH  = IMAGES_DIR / 'camera_state.json'   # {"sha256": ..., "since": epoch} (fallback)
 STATUS_PATH = IMAGES_DIR / 'camera_status.txt'   # uploaded; first word OK or STALE
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -78,9 +84,22 @@ def fetch_image(raw_path: Path) -> bool:
         return False
 
 
-def check_stale(raw_path: Path):
-    """Compare the fetched image with the previous one.
-    Returns (stale, since) where since is when the current image was first seen."""
+def fetch_picture_time():
+    """Epoch seconds when the snapshot was taken (entity attribute 'timestamp'), or None."""
+    try:
+        r = requests.get(f"{HA_URL}/api/states/{ENTITY_ID}",
+                         headers={"Authorization": f"Bearer {HA_TOKEN}"}, timeout=30)
+        r.raise_for_status()
+        ts = r.json().get('attributes', {}).get('timestamp')
+        return float(ts) if ts else None
+    except (requests.RequestException, ValueError, TypeError) as e:
+        logger.warning(f"Could not read picture timestamp: {e}")
+        return None
+
+
+def check_stale(raw_path: Path, picture_ts=None):
+    """Returns (stale, since): since is when the picture was taken (or, without a
+    timestamp, when these exact image bytes were first seen)."""
     digest = hashlib.sha256(raw_path.read_bytes()).hexdigest()
     now = time.time()
     try:
@@ -90,12 +109,15 @@ def check_stale(raw_path: Path):
     if state.get('sha256') != digest:
         state = {'sha256': digest, 'since': now}
         STATE_PATH.write_text(json.dumps(state) + "\n")
-    since = datetime.fromtimestamp(state['since'], EASTERN)
-    unchanged_min = (now - state['since']) / 60
-    stale = unchanged_min > STALE_AFTER_MINUTES
+    since_ts = picture_ts if picture_ts else state['since']
+    since = datetime.fromtimestamp(since_ts, EASTERN)
+    age_min = (now - since_ts) / 60
+    stale = age_min > STALE_AFTER_MINUTES
+    logger.info(f"Picture taken {since:%Y-%m-%d %H:%M:%S %Z} ({age_min:.0f} min ago"
+                f"{'' if picture_ts else ', no timestamp: age from unchanged image'})")
     if stale:
-        logger.warning(f"Camera image STALE: unchanged since {since:%Y-%m-%d %H:%M:%S %Z} "
-                       f"({unchanged_min:.0f} min)")
+        logger.warning(f"Camera image STALE: no new picture since {since:%Y-%m-%d %H:%M:%S %Z} "
+                       f"({age_min:.0f} min)")
     return stale, since
 
 
@@ -106,15 +128,17 @@ def write_status(stale: bool, since: datetime) -> None:
     first = f"STALE since {since:%Y-%m-%d %H:%M:%S %Z}" if stale else "OK"
     STATUS_PATH.write_text(
         f"{first}\n"
-        f"image unchanged for {unchanged_min:.0f} min (stale after {STALE_AFTER_MINUTES})\n"
+        f"picture taken {since:%Y-%m-%d %H:%M:%S %Z}, {unchanged_min:.0f} min ago (stale after {STALE_AFTER_MINUTES})\n"
         f"checked {checked:%Y-%m-%d %H:%M:%S %Z}\n"
     )
 
 
-def apply_timestamp_overlay(raw_path: Path, output_path: Path, stale_since=None) -> bool:
-    """Apply black banner + timestamp overlay using ffmpeg.
-    If stale_since is set, add a red 'STALE since ...' at the right end of the banner."""
-    eastern_time = datetime.now(EASTERN)
+def apply_timestamp_overlay(raw_path: Path, output_path: Path, picture_time=None,
+                            stale: bool = False) -> bool:
+    """Enlarge small images to MIN_WIDTH, then add a black banner with the camera name and
+    the time the picture was taken (now, if unknown). If stale, add a red 'STALE since ...'
+    at the right end of the banner."""
+    eastern_time = picture_time or datetime.now(EASTERN)
     timestamp = eastern_time.strftime("%Y-%m-%d %H:%M:%S EST")
     # Escape special characters for ffmpeg drawtext: colons and spaces
     label = CAMERA_LABEL.replace("\\", "\\\\").replace(":", "\\:").replace(" ", "\\ ")
@@ -123,6 +147,7 @@ def apply_timestamp_overlay(raw_path: Path, output_path: Path, stale_since=None)
     logger.info(f"Timestamp: {timestamp}")
 
     vf = (
+        f"scale=w=max(iw\\,{MIN_WIDTH}):h=-2:flags=lanczos,"
         "drawbox=x=0:y=0:w=iw:h=35:color=black@0.85:t=fill,"
         f"drawtext=text='{text}'"
         ":fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
@@ -131,8 +156,8 @@ def apply_timestamp_overlay(raw_path: Path, output_path: Path, stale_since=None)
         ":x=10"
         ":y=8"
     )
-    if stale_since is not None:
-        stale_txt = f"STALE since {stale_since:%Y-%m-%d %H:%M}".replace(":", "\\:").replace(" ", "\\ ")
+    if stale and picture_time is not None:
+        stale_txt = f"STALE since {picture_time:%Y-%m-%d %H:%M}".replace(":", "\\:").replace(" ", "\\ ")
         vf += (
             f",drawtext=text='{stale_txt}'"
             ":fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
@@ -209,12 +234,12 @@ def main():
         logger.error("Image fetch failed — aborting")
         sys.exit(1)
 
-    # Step 2: Is HA stuck serving the same image?
-    stale, since = check_stale(raw_path)
+    # Step 2: When was the picture taken, and is it too old?
+    stale, since = check_stale(raw_path, fetch_picture_time())
     write_status(stale, since)
 
-    # Step 3: Apply timestamp overlay (with STALE marker in the heading if stuck)
-    if not apply_timestamp_overlay(raw_path, output_path, since if stale else None):
+    # Step 3: Heading with picture time (plus STALE marker if too old)
+    if not apply_timestamp_overlay(raw_path, output_path, since, stale):
         logger.error("ffmpeg overlay failed — aborting")
         sys.exit(1)
 
