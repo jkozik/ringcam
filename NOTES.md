@@ -57,6 +57,15 @@ Notes:
 - ring-mqtt has its own Ring login. If it's ever lost, redo the 2FA login on its web page, `http://192.168.0.28:55123`.
 - ring-mqtt and Home Assistant must use the **same** MQTT broker (osprey's). The Naperville ↔ osprey broker-to-broker link isn't in this path, and `ring/#` should stay off that link.
 - The old `…_live_view` entity still exists and can be used as an emergency fallback by changing `ENTITY_ID`.
+- The 14-minute interval is deliberate, because the camera runs on a solar-charged battery. The 5-minute cron job doesn't wake the camera. It only reads the latest snapshot Home Assistant already has, and only ring-mqtt asks the camera for pictures. Running cron more often costs no battery; it just gets each new snapshot onto the websites within 5 minutes.
+- To check the whole path from .128 (network, Cloudflare tunnel, token, entity name):
+  ```bash
+  set -a; . ./.env; set +a
+  curl -s -o /tmp/bayou.jpg -w 'HTTP %{http_code}, %{size_download} bytes\n' \
+    -H "Authorization: Bearer $HA_TOKEN" \
+    https://ha.jackkozik.com/api/camera_proxy/camera.bayou_view_from_deck_snapshot
+  ```
+  Expect `HTTP 200` and tens of KB. `401` means a bad or revoked token, `404` a wrong entity name, and `000` or a hang a network or Cloudflare problem.
 
 ## Stale-image detection
 
@@ -143,6 +152,7 @@ While it's being fixed, the website keeps showing the last picture with STALE in
 - **2026-11-28** — Added stale-image detection, the STALE heading, the uploaded `camera_status.txt`, and the Zabbix checks on .153. It immediately showed that the `…_live_view` image only changes on motion.
 - **2026-11-28** — Ring Snapshot Capture changed from 1 h to 14 min, and ring-mqtt set up on osprey.
 - **2026-11-29** — Switched to `camera.bayou_view_from_deck_snapshot`. The heading now shows when the picture was taken, STALE is based on that time, and 640×360 snapshots are enlarged to 1280 wide.
+- **2026-11-30** — The Claude session on osprey updated ring-mqtt and Home Assistant, then asked for an end-to-end check from .128 (network, Cloudflare tunnel, token, entity name). From .128, `camera_proxy/camera.bayou_view_from_deck_snapshot` returned HTTP 200, 30,912 bytes, 640×360 and a current daytime picture, with timestamp attribute `1796063619` (18:33:39 UTC, about 9 minutes old, type `interval`). The previous 24 hours of cron runs showed 104 different pictures about every 14 minutes, no STALE warnings and no errors. The .128 side needed no change.
 
 ## Leftovers / known quirks
 
